@@ -1,207 +1,137 @@
-import csv
-import gc
 import statistics
-import sys
+import threading
 import time
-from pathlib import Path
 
 
-DATASET = Path(__file__).with_name("upload") / "medcorp_legacy_dump.csv"
-ITERATIONS = 25
-PATIENT_READ_COUNT = 1_000
+THREAD_COUNTS = (2, 4, 8, 16, 32)
+SYNTHETIC_DELAY_SECONDS = 0.001
+RUNS = 5
 
 
-def load_rows(path):
-    with path.open(newline="", encoding="utf-8-sig") as stream:
-        return list(csv.DictReader(stream))
+class DoctorRecord:
+    def __init__(self):
+        self.phone_update_count = 0
 
 
-def build_bcnf(rows):
-    """Build dictionaries equivalent to the normalized relations."""
-    patients = {}
-    doctors = {}
-    wards = {}
-    treatments = {}
-    appointments = {}
-    blood_types = {}
-    specialties = {}
+class AppointmentRecord:
+    def __init__(self):
+        self.version = 0
 
-    for appointment_id, row in enumerate(rows, start=1):
-        patient_id = row["Patient_ID"]
-        doctor_id = row["Doctor_ID"]
-        ward_id = row["Ward_ID"]
-        treatment_code = row["Treatment_Code"]
-        blood_type = row["Patient_Blood_Type"]
-        specialty = row["Doctor_Specialty"]
 
-        patients.setdefault(
-            patient_id,
-            {
-                "Patient_ID": patient_id,
-                "Patient_Name": row["Patient_Name"],
-                "Patient_DOB": row["Patient_DOB"],
-                "Blood_Type": blood_type,
-            },
-        )
-        doctors.setdefault(
-            doctor_id,
-            {
-                "Doctor_ID": doctor_id,
-                "Doctor_Name": row["Doctor_Name"],
-                "Doctor_Phone": row["Doctor_Phone"],
-                "Specialty_Name": specialty,
-            },
-        )
-        wards.setdefault(
-            ward_id,
-            {"Ward_ID": ward_id, 
-             "Ward_Location": row["Ward_Location"]},
-        )
-        treatments.setdefault(
-            treatment_code,
-            {
-                "Treatment_Code": treatment_code,
-                "Treatment_Description": row["Treatment_Description"],
-                "Treatment_Cost": row["Treatment_Cost"],
-            },
-        )
-        blood_types.setdefault(blood_type, {"Blood_Type": blood_type})
-        specialties.setdefault(specialty, {"Specialty_Name": specialty})
-        appointments[appointment_id] = {
-            "Appointment_ID": appointment_id,
-            "Appointment_Date": row["Appointment_Date"],
-            "Patient_ID": patient_id,
-            "Doctor_ID": doctor_id,
-            "Ward_ID": ward_id,
-            "Treatment_Code": treatment_code,
-        }
+def phase_one_race(thread_count):
+    doctor = DoctorRecord()
+    start_barrier = threading.Barrier(thread_count)
 
+    def transaction():
+        start_barrier.wait()
+        value = doctor.phone_update_count  # READ
+        time.sleep(SYNTHETIC_DELAY_SECONDS)  # network/database delay
+        doctor.phone_update_count = value + 1  # WRITE
+
+    threads = [threading.Thread(target=transaction) for _ in range(thread_count)]
+    start = time.perf_counter()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    return thread_count, thread_count, doctor.phone_update_count, elapsed_ms
+
+
+def phase_two_strict_lock(thread_count):
+    doctor = DoctorRecord()
+    lock = threading.Lock()
+    start_barrier = threading.Barrier(thread_count)
+
+    def transaction():
+        start_barrier.wait()
+        with lock:
+            value = doctor.phone_update_count  # READ
+            time.sleep(SYNTHETIC_DELAY_SECONDS)  # delay while lock is held
+            doctor.phone_update_count = value + 1  # WRITE
+
+    threads = [threading.Thread(target=transaction) for _ in range(thread_count)]
+    start = time.perf_counter()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    return thread_count, thread_count, doctor.phone_update_count, elapsed_ms
+
+
+def phase_two_deadlock_probe(timeout_seconds=0.05):
+    doctor_lock = threading.Lock()
+    appointment_lock = threading.Lock()
+    barrier = threading.Barrier(2)
+    completed = []
+
+    def first_transaction():
+        with doctor_lock:
+            barrier.wait()
+            time.sleep(SYNTHETIC_DELAY_SECONDS)
+            acquired = appointment_lock.acquire(timeout=timeout_seconds)
+            if acquired:
+                appointment_lock.release()
+            completed.append(acquired)
+
+    def second_transaction():
+        with appointment_lock:
+            barrier.wait()
+            time.sleep(SYNTHETIC_DELAY_SECONDS)
+            acquired = doctor_lock.acquire(timeout=timeout_seconds)
+            if acquired:
+                doctor_lock.release()
+            completed.append(acquired)
+
+    first = threading.Thread(target=first_transaction)
+    second = threading.Thread(target=second_transaction)
+    first.start()
+    second.start()
+    first.join(timeout_seconds * 4)
+    second.join(timeout_seconds * 4)
+    deadlock_detected = first.is_alive() or second.is_alive() or not all(completed)
+    return deadlock_detected
+
+
+def median_run(function, thread_count):
+    samples = [function(thread_count) for _ in range(RUNS)]
     return {
-        "patients": patients,
-        "doctors": doctors,
-        "wards": wards,
-        "treatments": treatments,
-        "blood_types": blood_types,
-        "specialties": specialties,
-        "appointments": appointments,
+        "threads": thread_count,
+        "expected": samples[-1][1],
+        "actual_median": statistics.median(item[2] for item in samples),
+        "time_ms_median": statistics.median(item[3] for item in samples),
+        "lost_updates": statistics.median(item[1] - item[2] for item in samples),
     }
 
 
-def deep_size(value, seen=None):
-    if seen is None:
-        seen = set()
-    object_id = id(value)
-    if object_id in seen:
-        return 0
-    seen.add(object_id)
-    size = sys.getsizeof(value)
-    if isinstance(value, dict):
-        size += sum(deep_size(k, seen) + deep_size(v, seen) for k, v in value.items())
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        size += sum(deep_size(item, seen) for item in value)
-    return size
-
-
-def measure(operation, iterations=ITERATIONS):
-    samples = []
-    for _ in range(iterations):
-        start = time.perf_counter_ns()
-        operation()
-        samples.append((time.perf_counter_ns() - start) / 1_000_000)
-    return statistics.median(samples)
-
-
-def make_flat_mutation(rows, doctor_id, new_phone):
-    def operation():
-        for row in rows:
-            if row["Doctor_ID"] == doctor_id:
-                row["Doctor_Phone"] = new_phone
-
-    return operation
-
-
-def make_normalized_mutation(bcnf, doctor_id, new_phone):
-    def operation():
-        bcnf["doctors"][doctor_id]["Doctor_Phone"] = new_phone
-
-    return operation
-
-
-def reconstruct_flat(rows, patient_ids):
-    patient_set = set(patient_ids)
-    return [row for row in rows if row["Patient_ID"] in patient_set]
-
-
-def reconstruct_normalized(bcnf, patient_ids):
-    appointments_by_patient = {}
-    for appointment in bcnf["appointments"].values():
-        appointments_by_patient.setdefault(appointment["Patient_ID"], []).append(appointment)
-
-    records = []
-    for patient_id in patient_ids:
-        patient = bcnf["patients"][patient_id]
-        for appointment in appointments_by_patient.get(patient_id, []):
-            doctor = bcnf["doctors"][appointment["Doctor_ID"]]
-            ward = bcnf["wards"][appointment["Ward_ID"]]
-            treatment = bcnf["treatments"][appointment["Treatment_Code"]]
-            records.append(
-                {
-                    "Patient_ID": patient_id,
-                    "Patient_Name": patient["Patient_Name"],
-                    "Patient_DOB": patient["Patient_DOB"],
-                    "Patient_Blood_Type": patient["Blood_Type"],
-                    "Appointment_Date": appointment["Appointment_Date"],
-                    "Doctor_ID": doctor["Doctor_ID"],
-                    "Doctor_Name": doctor["Doctor_Name"],
-                    "Doctor_Specialty": doctor["Specialty_Name"],
-                    "Doctor_Phone": doctor["Doctor_Phone"],
-                    "Ward_ID": ward["Ward_ID"],
-                    "Ward_Location": ward["Ward_Location"],
-                    "Treatment_Code": treatment["Treatment_Code"],
-                    "Treatment_Description": treatment["Treatment_Description"],
-                    "Treatment_Cost": treatment["Treatment_Cost"],
-                }
-            )
-    return records
-
-
 def main():
-    if not DATASET.exists():
-        raise FileNotFoundError(f"Dataset not found: {DATASET}")
+    print("PHASE 1: UNENFORCED ACCESS / LOST UPDATE RACE")
+    print("threads expected actual lost_updates time_ms")
+    for count in THREAD_COUNTS:
+        result = median_run(phase_one_race, count)
+        print(
+            result["threads"],
+            result["expected"],
+            int(result["actual_median"]),
+            int(result["lost_updates"]),
+            f'{result["time_ms_median"]:.3f}',
+        )
 
-    rows = load_rows(DATASET)
-    bcnf = build_bcnf(rows)
-    patient_ids = list(bcnf["patients"])[:PATIENT_READ_COUNT]
-    doctor_id = rows[0]["Doctor_ID"]
-    original_phone = bcnf["doctors"][doctor_id]["Doctor_Phone"]
+    print("\nPHASE 2: STRICT ISOLATION / BOTTLENECK")
+    print("threads expected actual lost_updates time_ms")
+    for count in THREAD_COUNTS:
+        result = median_run(phase_two_strict_lock, count)
+        print(
+            result["threads"],
+            result["expected"],
+            int(result["actual_median"]),
+            int(result["lost_updates"]),
+            f'{result["time_ms_median"]:.3f}',
+        )
 
-    flat_mutation = make_flat_mutation(rows, doctor_id, "BENCHMARK-PHONE")
-    normalized_mutation = make_normalized_mutation(bcnf, doctor_id, "BENCHMARK-PHONE")
-    flat_mutation_ms = measure(flat_mutation)
-    for row in rows:
-        if row["Doctor_ID"] == doctor_id:
-            row["Doctor_Phone"] = original_phone
-    normalized_mutation_ms = measure(normalized_mutation)
-    bcnf["doctors"][doctor_id]["Doctor_Phone"] = original_phone
-
-    flat_read_ms = measure(lambda: reconstruct_flat(rows, patient_ids))
-    normalized_read_ms = measure(lambda: reconstruct_normalized(bcnf, patient_ids))
-
-    gc.collect()
-    flat_bytes = deep_size(rows)
-    gc.collect()
-    normalized_bytes = deep_size(bcnf)
-
-    print(f"Rows: {len(rows):,}")
-    print(f"Patients reconstructed: {len(patient_ids):,}")
-    print(f"Flat memory (MB): {flat_bytes / 1024 / 1024:.3f}")
-    print(f"BCNF memory (MB): {normalized_bytes / 1024 / 1024:.3f}")
-    print(f"Flat mutation median (ms): {flat_mutation_ms:.6f}")
-    print(f"BCNF mutation median (ms): {normalized_mutation_ms:.6f}")
-    print(f"Flat read median (ms): {flat_read_ms:.6f}")
-    print(f"BCNF read median (ms): {normalized_read_ms:.6f}")
-    print(f"Flat records reconstructed: {len(reconstruct_flat(rows, patient_ids)):,}")
-    print(f"BCNF records reconstructed: {len(reconstruct_normalized(bcnf, patient_ids)):,}")
+    print("\nPHASE 2 DEADLOCK PROBE")
+    print("opposite lock ordering detected:", phase_two_deadlock_probe())
 
 
 if __name__ == "__main__":
